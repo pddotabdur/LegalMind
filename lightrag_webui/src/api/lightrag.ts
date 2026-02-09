@@ -138,10 +138,60 @@ export type QueryRequest = {
   user_prompt?: string
   /** Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued. Default is True. */
   enable_rerank?: boolean
+  /** Enable simplified LegalMind demo endpoint flow in WebUI. */
+  usecase_demo_mode?: boolean
+  /** Enable agentic evaluation block for LegalMind demo flow. */
+  usecase_agentic_eval?: boolean
+  /** Groundedness threshold for use-case agentic evaluation. */
+  usecase_groundedness_threshold?: number
+  /** Number of adversarial follow-up questions for use-case evaluation. */
+  usecase_adversarial_count?: number
 }
 
 export type QueryResponse = {
   response: string
+}
+
+export type UseCaseReference = {
+  reference_id: string
+  file_path: string
+  content?: string[]
+}
+
+export type UseCaseEvaluationResult = {
+  overall_passed: boolean
+  compliance_auditor?: {
+    passed: boolean
+    groundedness_score: number
+    threshold: number
+    idk_fallback_used: boolean
+    contexts_count: number
+  }
+  shepardizer?: {
+    passed: boolean
+    references_count: number
+    all_references_have_ids_and_paths: boolean
+  }
+  adversarial_lawyer?: {
+    passed: boolean
+    questions_run: number
+    results: Array<{
+      question: string
+      response: string
+      groundedness_score: number
+      references_count: number
+      passed: boolean
+    }>
+  }
+}
+
+export type UseCaseQueryResponse = {
+  response: string
+  references?: UseCaseReference[]
+}
+
+export type UseCaseEvaluateResponse = UseCaseQueryResponse & {
+  evaluation: UseCaseEvaluationResult
 }
 
 export type EntityUpdateResponse = {
@@ -510,6 +560,34 @@ export const getDocumentsScanProgress = async (): Promise<LightragDocumentsScanP
 
 export const queryText = async (request: QueryRequest): Promise<QueryResponse> => {
   const response = await axiosInstance.post('/query', request)
+  return response.data
+}
+
+export const queryUseCase = async (
+  request: QueryRequest
+): Promise<UseCaseQueryResponse> => {
+  const payload = {
+    query: request.query,
+    top_k: request.top_k,
+    chunk_top_k: request.chunk_top_k,
+    include_chunk_content: true
+  }
+  const response = await axiosInstance.post('/query/usecase', payload)
+  return response.data
+}
+
+export const queryUseCaseEvaluate = async (
+  request: QueryRequest
+): Promise<UseCaseEvaluateResponse> => {
+  const payload = {
+    query: request.query,
+    top_k: request.top_k,
+    chunk_top_k: request.chunk_top_k,
+    include_chunk_content: true,
+    groundedness_threshold: request.usecase_groundedness_threshold ?? 0.2,
+    adversarial_count: request.usecase_adversarial_count ?? 2
+  }
+  const response = await axiosInstance.post('/query/usecase/evaluate', payload)
   return response.data
 }
 

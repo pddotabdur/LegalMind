@@ -84,6 +84,9 @@ interface SettingsState {
   triggerSearchLabelDropdownRefresh: () => void
 }
 
+const LEGAL_MVP_USER_PROMPT =
+  'Legal mode: answer only from retrieved context, include inline citation ids like [1], and if evidence is insufficient respond with exactly "I do not know based on the provided documents."'
+
 const useSettingsStoreBase = create<SettingsState>()(
   persist(
     (set) => ({
@@ -122,7 +125,7 @@ const useSettingsStoreBase = create<SettingsState>()(
       userPromptHistory: [],
 
       querySettings: {
-        mode: 'global',
+        mode: 'hybrid',
         top_k: 40,
         chunk_top_k: 20,
         max_entity_tokens: 6000,
@@ -132,8 +135,12 @@ const useSettingsStoreBase = create<SettingsState>()(
         only_need_prompt: false,
         stream: true,
         history_turns: 0,
-        user_prompt: '',
-        enable_rerank: true
+        user_prompt: LEGAL_MVP_USER_PROMPT,
+        enable_rerank: true,
+        usecase_demo_mode: true,
+        usecase_agentic_eval: true,
+        usecase_groundedness_threshold: 0.2,
+        usecase_adversarial_count: 2
       },
 
       setTheme: (theme: Theme) => set({ theme }),
@@ -238,7 +245,7 @@ const useSettingsStoreBase = create<SettingsState>()(
     {
       name: 'settings-storage',
       storage: createJSONStorage(() => localStorage),
-      version: 19,
+      version: 21,
       migrate: (state: any, version: number) => {
         if (version < 2) {
           state.showEdgeLabel = false
@@ -339,6 +346,23 @@ const useSettingsStoreBase = create<SettingsState>()(
           // Remove deprecated response_type parameter
           if (state.querySettings) {
             delete state.querySettings.response_type
+          }
+        }
+        if (version < 20) {
+          // Legal MVP defaults
+          if (state.querySettings) {
+            state.querySettings.mode = 'hybrid'
+            if (!state.querySettings.user_prompt || !state.querySettings.user_prompt.trim()) {
+              state.querySettings.user_prompt = LEGAL_MVP_USER_PROMPT
+            }
+          }
+        }
+        if (version < 21) {
+          if (state.querySettings) {
+            state.querySettings.usecase_demo_mode = true
+            state.querySettings.usecase_agentic_eval = true
+            state.querySettings.usecase_groundedness_threshold = 0.2
+            state.querySettings.usecase_adversarial_count = 2
           }
         }
         return state

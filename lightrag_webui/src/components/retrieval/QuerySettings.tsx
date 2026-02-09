@@ -39,7 +39,7 @@ export default function QuerySettings() {
 
   // Default values for reset functionality
   const defaultValues = useMemo(() => ({
-    mode: 'mix' as QueryMode,
+    mode: 'hybrid' as QueryMode,
     top_k: 40,
     chunk_top_k: 20,
     max_entity_tokens: 6000,
@@ -147,7 +147,7 @@ export default function QuerySettings() {
                 </Select>
                 <ResetButton
                   onClick={() => handleReset('mode')}
-                  title="Reset to default (Mix)"
+                  title="Reset to default (Hybrid)"
                 />
               </div>
             </>
@@ -445,6 +445,57 @@ export default function QuerySettings() {
                   id="stream"
                   checked={querySettings.stream}
                   onCheckedChange={(checked) => handleChange('stream', checked)}
+                />
+              </div>
+
+              <div className="mt-2 border-t pt-2">
+                <div className="mb-2 ml-1 text-xs font-semibold">Use Case Demo</div>
+
+                <div className="flex items-center gap-2">
+                  <label htmlFor="usecase_demo_mode" className="flex-1 ml-1 cursor-pointer">
+                    Use server use-case mode
+                  </label>
+                  <Checkbox
+                    className="mr-10 cursor-pointer"
+                    id="usecase_demo_mode"
+                    checked={querySettings.usecase_demo_mode ?? true}
+                    onCheckedChange={(checked) => handleChange('usecase_demo_mode', checked)}
+                  />
+                </div>
+
+                <div className="flex items-center gap-2 mt-2">
+                  <label htmlFor="usecase_agentic_eval" className="flex-1 ml-1 cursor-pointer">
+                    Agentic evaluation
+                  </label>
+                  <Checkbox
+                    className="mr-10 cursor-pointer"
+                    id="usecase_agentic_eval"
+                    checked={querySettings.usecase_agentic_eval ?? true}
+                    onCheckedChange={(checked) => handleChange('usecase_agentic_eval', checked)}
+                  />
+                </div>
+
+                <div className="mt-2 ml-1">Groundedness threshold</div>
+                <Input
+                  id="usecase_groundedness_threshold"
+                  type="number"
+                  step={0.05}
+                  min={0}
+                  max={1}
+                  value={querySettings.usecase_groundedness_threshold ?? 0.2}
+                  onChange={(e) => handleChange('usecase_groundedness_threshold', parseFloat(e.target.value) || 0.2)}
+                  className="h-9"
+                />
+
+                <div className="mt-2 ml-1">Adversarial follow-up count</div>
+                <Input
+                  id="usecase_adversarial_count"
+                  type="number"
+                  min={0}
+                  max={3}
+                  value={querySettings.usecase_adversarial_count ?? 2}
+                  onChange={(e) => handleChange('usecase_adversarial_count', parseInt(e.target.value) || 0)}
+                  className="h-9"
                 />
               </div>
             </>

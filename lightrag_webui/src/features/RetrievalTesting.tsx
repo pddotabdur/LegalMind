@@ -3,7 +3,7 @@ import Input from '@/components/ui/Input'
 import Button from '@/components/ui/Button'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { throttle } from '@/lib/utils'
-import { queryText, queryTextStream } from '@/api/lightrag'
+import { queryText, queryTextStream, queryUseCase, queryUseCaseEvaluate } from '@/api/lightrag'
 import { errorMessage } from '@/lib/utils'
 import { useSettingsStore } from '@/stores/settings'
 import { useDebounce } from '@/hooks/useDebounce'
@@ -99,6 +99,51 @@ const parseCOTContent = (content: string) => {
     displayContent,
     hasValidThinkBlock: hasThinkStart && hasThinkEnd && startMatches.length === endMatches.length
   }
+}
+
+const formatUseCaseFooter = (result: any): string => {
+  const lines: string[] = []
+  const references = result?.references || []
+  if (references.length > 0) {
+    lines.push('---')
+    lines.push('**Sources**')
+    for (const ref of references) {
+      const refId = ref?.reference_id ?? '?'
+      const filePath = ref?.file_path ?? 'unknown'
+      lines.push(`- [${refId}] ${filePath}`)
+    }
+  }
+
+  const evaluation = result?.evaluation
+  if (evaluation) {
+    const compliance = evaluation?.compliance_auditor || {}
+    const shepardizer = evaluation?.shepardizer || {}
+    const adversarial = evaluation?.adversarial_lawyer || {}
+    lines.push('---')
+    lines.push('**Agentic Evaluation**')
+    lines.push(`- overall_passed: ${evaluation?.overall_passed ? 'true' : 'false'}`)
+    lines.push(
+      `- compliance_auditor: passed=${compliance?.passed ? 'true' : 'false'}, score=${compliance?.groundedness_score ?? 'n/a'}, threshold=${compliance?.threshold ?? 'n/a'}`
+    )
+    lines.push(
+      `- shepardizer: passed=${shepardizer?.passed ? 'true' : 'false'}, references_count=${shepardizer?.references_count ?? 0}`
+    )
+    lines.push(
+      `- adversarial_lawyer: passed=${adversarial?.passed ? 'true' : 'false'}, questions_run=${adversarial?.questions_run ?? 0}`
+    )
+
+    const advResults = adversarial?.results || []
+    if (advResults.length > 0) {
+      lines.push('- adversarial_results:')
+      for (const item of advResults) {
+        lines.push(
+          `  - ${item?.passed ? 'PASS' : 'FAIL'} | score=${item?.groundedness_score ?? 'n/a'} | refs=${item?.references_count ?? 0} | ${item?.question ?? ''}`
+        )
+      }
+    }
+  }
+
+  return lines.length > 0 ? `\n\n${lines.join('\n')}` : ''
 }
 
 export default function RetrievalTesting() {
@@ -369,7 +414,20 @@ export default function RetrievalTesting() {
 
       try {
         // Run query
-        if (state.querySettings.stream) {
+        const useCaseMode = state.querySettings.usecase_demo_mode ?? true
+        const useCaseAgenticEval = state.querySettings.usecase_agentic_eval ?? true
+
+        if (useCaseMode) {
+          if (useCaseAgenticEval) {
+            const response = await queryUseCaseEvaluate(queryParams)
+            const footer = formatUseCaseFooter(response)
+            updateAssistantMessage((response.response || '') + footer)
+          } else {
+            const response = await queryUseCase(queryParams)
+            const footer = formatUseCaseFooter(response)
+            updateAssistantMessage((response.response || '') + footer)
+          }
+        } else if (state.querySettings.stream) {
           let errorMessage = ''
           await queryTextStream(queryParams, updateAssistantMessage, (error) => {
             errorMessage += error

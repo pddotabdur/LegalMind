@@ -108,6 +108,7 @@ from lightrag.utils import (
     check_storage_env_vars,
     generate_track_id,
     convert_to_user_format,
+    setup_logger,
     logger,
     subtract_source_ids,
     make_relation_chunk_key,
@@ -159,7 +160,6 @@ class LightRAG:
     """Workspace for data isolation. Defaults to empty string if WORKSPACE environment variable is not set."""
 
     # ---
-    # TODO: Deprecated, use setup_logger in utils.py instead
     log_level: int | None = field(default=None)
     log_file_path: str | None = field(default=None)
 

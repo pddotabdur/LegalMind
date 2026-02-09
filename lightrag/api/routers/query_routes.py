@@ -3,6 +3,8 @@ This module contains all query-related routes for the LightRAG API.
 """
 
 import json
+import os
+import re
 from typing import Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from lightrag.base import QueryParam
@@ -12,6 +14,88 @@ from pydantic import BaseModel, Field, field_validator
 
 router = APIRouter(tags=["query"])
 
+ALLOWED_QUERY_MODES = {"local", "global", "hybrid", "naive", "mix", "bypass"}
+DEFAULT_QUERY_MODE = os.getenv("DEFAULT_QUERY_MODE", "hybrid").strip().lower()
+if DEFAULT_QUERY_MODE not in ALLOWED_QUERY_MODES:
+    logger.warning(
+        "Invalid DEFAULT_QUERY_MODE=%s, falling back to hybrid",
+        DEFAULT_QUERY_MODE,
+    )
+    DEFAULT_QUERY_MODE = "hybrid"
+
+FORCE_HYBRID_QUERY = os.getenv("FORCE_HYBRID_QUERY", "false").lower() == "true"
+FORCE_INCLUDE_REFERENCES = (
+    os.getenv("FORCE_INCLUDE_REFERENCES", "false").lower() == "true"
+)
+
+AGENTIC_GROUNDEDNESS_THRESHOLD = float(
+    os.getenv("AGENTIC_GROUNDEDNESS_THRESHOLD", "0.2")
+)
+AGENTIC_MAX_ADVERSARIAL_QUESTIONS = int(
+    os.getenv("AGENTIC_MAX_ADVERSARIAL_QUESTIONS", "3")
+)
+AGENTIC_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "by",
+    "for",
+    "from",
+    "has",
+    "he",
+    "in",
+    "is",
+    "it",
+    "its",
+    "of",
+    "on",
+    "or",
+    "that",
+    "the",
+    "to",
+    "was",
+    "were",
+    "will",
+    "with",
+    "this",
+    "these",
+    "those",
+    "into",
+    "about",
+    "can",
+    "could",
+    "should",
+    "would",
+}
+
+
+def _tokenize_eval(text: str) -> set[str]:
+    words = re.findall(r"[A-Za-z0-9_]+", (text or "").lower())
+    return {w for w in words if len(w) >= 4 and w not in AGENTIC_STOPWORDS}
+
+
+def _lexical_overlap_score(answer: str, contexts: list[str]) -> float:
+    answer_terms = _tokenize_eval(answer)
+    if not answer_terms:
+        return 0.0
+    context_terms = _tokenize_eval(" ".join(contexts))
+    if not context_terms:
+        return 0.0
+    return len(answer_terms.intersection(context_terms)) / len(answer_terms)
+
+
+def _extract_contexts_from_data(data: dict[str, Any]) -> list[str]:
+    contexts: list[str] = []
+    for chunk in data.get("chunks", []):
+        content = chunk.get("content", "")
+        if isinstance(content, str) and content.strip():
+            contexts.append(content.strip())
+    return contexts
+
 
 class QueryRequest(BaseModel):
     query: str = Field(
@@ -20,7 +104,7 @@ class QueryRequest(BaseModel):
     )
 
     mode: Literal["local", "global", "hybrid", "naive", "mix", "bypass"] = Field(
-        default="mix",
+        default=DEFAULT_QUERY_MODE,
         description="Query mode",
     )
 
@@ -137,10 +221,60 @@ class QueryRequest(BaseModel):
             exclude_none=True, exclude={"query", "include_chunk_content"}
         )
 
+        if FORCE_HYBRID_QUERY:
+            request_data["mode"] = "hybrid"
+
         # Ensure `mode` and `stream` are set explicitly
         param = QueryParam(**request_data)
         param.stream = is_stream
         return param
+
+
+class UseCaseQueryRequest(BaseModel):
+    """Simplified request for LegalMind-style demo queries."""
+
+    query: str = Field(
+        min_length=3,
+        description="The query text",
+    )
+    top_k: Optional[int] = Field(
+        ge=1,
+        default=None,
+        description="Number of top entities/relations to retrieve.",
+    )
+    chunk_top_k: Optional[int] = Field(
+        ge=1,
+        default=None,
+        description="Number of text chunks to retrieve.",
+    )
+    include_chunk_content: Optional[bool] = Field(
+        default=False,
+        description="If True, include retrieved chunk text in references.",
+    )
+
+    @field_validator("query", mode="after")
+    @classmethod
+    def query_strip_after(cls, query: str) -> str:
+        return query.strip()
+
+
+class UseCaseEvaluateRequest(UseCaseQueryRequest):
+    groundedness_threshold: Optional[float] = Field(
+        default=AGENTIC_GROUNDEDNESS_THRESHOLD,
+        ge=0.0,
+        le=1.0,
+        description="Threshold for groundedness pass/fail.",
+    )
+    adversarial_questions: Optional[List[str]] = Field(
+        default=None,
+        description="Optional explicit adversarial follow-up questions.",
+    )
+    adversarial_count: Optional[int] = Field(
+        default=2,
+        ge=0,
+        le=AGENTIC_MAX_ADVERSARIAL_QUESTIONS,
+        description="Number of auto-generated adversarial follow-ups if not provided.",
+    )
 
 
 class ReferenceItem(BaseModel):
@@ -175,6 +309,16 @@ class QueryDataResponse(BaseModel):
     )
 
 
+class UseCaseEvaluateResponse(BaseModel):
+    response: str = Field(description="Primary response from /query/usecase flow.")
+    references: Optional[List[ReferenceItem]] = Field(
+        default=None, description="References used by the primary response."
+    )
+    evaluation: Dict[str, Any] = Field(
+        description="Agentic evaluation output (compliance auditor, shepardizer, adversarial lawyer)."
+    )
+
+
 class StreamChunkResponse(BaseModel):
     """Response model for streaming chunks in NDJSON format"""
 
@@ -192,6 +336,218 @@ class StreamChunkResponse(BaseModel):
 
 def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
     combined_auth = get_combined_auth_dependency(api_key)
+    legal_use_case_prompt = (
+        "You are a legal knowledge assistant. Use only the retrieved context. "
+        "If the context is insufficient, respond exactly with: "
+        "\"I do not know based on the provided documents.\" "
+        "Always cite source references using [reference_id]."
+    )
+
+    def _enrich_references_with_chunk_content(
+        references: list[dict[str, Any]], data: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        chunks = data.get("chunks", [])
+        ref_id_to_content: dict[str, list[str]] = {}
+        for chunk in chunks:
+            ref_id = chunk.get("reference_id", "")
+            content = chunk.get("content", "")
+            if ref_id and content:
+                ref_id_to_content.setdefault(ref_id, []).append(content)
+
+        enriched_references = []
+        for ref in references:
+            ref_copy = ref.copy()
+            ref_id = ref.get("reference_id", "")
+            if ref_id in ref_id_to_content:
+                ref_copy["content"] = ref_id_to_content[ref_id]
+            enriched_references.append(ref_copy)
+        return enriched_references
+
+    async def _run_usecase_query(
+        query: str,
+        top_k_value: Optional[int],
+        chunk_top_k_value: Optional[int],
+        include_chunk_content: bool,
+    ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+        param = QueryParam(
+            mode="hybrid",
+            stream=False,
+            enable_rerank=True,
+            include_references=True,
+            user_prompt=legal_use_case_prompt,
+        )
+        if top_k_value is not None:
+            param.top_k = top_k_value
+        if chunk_top_k_value is not None:
+            param.chunk_top_k = chunk_top_k_value
+
+        result = await rag.aquery_llm(query, param=param)
+        llm_response = result.get("llm_response", {})
+        data = result.get("data", {})
+        response_content = llm_response.get("content", "")
+        if not response_content:
+            response_content = "No relevant context found for the query."
+
+        references = data.get("references", [])
+        if include_chunk_content:
+            references = _enrich_references_with_chunk_content(references, data)
+        return response_content, references, data
+
+    @router.post(
+        "/query/usecase",
+        response_model=QueryResponse,
+        dependencies=[Depends(combined_auth)],
+        summary="Simplified legal use-case query endpoint",
+    )
+    async def query_usecase(request: UseCaseQueryRequest):
+        """
+        Simplified endpoint for the LegalMind demo flow.
+
+        Behavior is fixed for demo consistency:
+        - Query mode is always `hybrid`
+        - References are always included
+        - Rerank is enabled (if configured)
+        - Prompt forces citation + "I do not know" fallback
+        """
+        try:
+            response_content, references, _ = await _run_usecase_query(
+                query=request.query,
+                top_k_value=request.top_k,
+                chunk_top_k_value=request.chunk_top_k,
+                include_chunk_content=bool(request.include_chunk_content),
+            )
+
+            return QueryResponse(response=response_content, references=references)
+        except Exception as e:
+            logger.error(f"Error processing use-case query: {str(e)}", exc_info=True)
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @router.post(
+        "/query/usecase/evaluate",
+        response_model=UseCaseEvaluateResponse,
+        dependencies=[Depends(combined_auth)],
+        summary="Legal use-case query with agentic evaluation",
+    )
+    async def query_usecase_evaluate(request: UseCaseEvaluateRequest):
+        """
+        Run simplified legal query and return an inline agentic evaluation:
+        - Compliance Auditor: groundedness score against retrieved chunks
+        - Shepardizer: citation/reference validation
+        - Adversarial Lawyer: follow-up stress questions and pass/fail
+        """
+        try:
+            threshold = (
+                request.groundedness_threshold
+                if request.groundedness_threshold is not None
+                else AGENTIC_GROUNDEDNESS_THRESHOLD
+            )
+            response_content, references, data = await _run_usecase_query(
+                query=request.query,
+                top_k_value=request.top_k,
+                chunk_top_k_value=request.chunk_top_k,
+                include_chunk_content=bool(request.include_chunk_content),
+            )
+
+            contexts = _extract_contexts_from_data(data)
+            groundedness_score = _lexical_overlap_score(response_content, contexts)
+            normalized_answer = response_content.strip().lower()
+            is_idk = (
+                "i do not know based on the provided documents" in normalized_answer
+                or "not enough information" in normalized_answer
+                or "insufficient" in normalized_answer
+            )
+
+            compliance_pass = groundedness_score >= threshold or is_idk
+
+            refs_have_ids = all(
+                bool(ref.get("reference_id")) and bool(ref.get("file_path"))
+                for ref in references
+            )
+            has_references = len(references) > 0
+            shepardizer_pass = has_references and refs_have_ids and (
+                groundedness_score >= threshold or is_idk
+            )
+
+            if request.adversarial_questions:
+                followup_questions = request.adversarial_questions[
+                    :AGENTIC_MAX_ADVERSARIAL_QUESTIONS
+                ]
+            else:
+                count = request.adversarial_count if request.adversarial_count else 2
+                count = min(max(count, 0), AGENTIC_MAX_ADVERSARIAL_QUESTIONS)
+                base = request.query
+                candidates = [
+                    f"What exceptions, carve-outs, or limitations apply to: {base}?",
+                    f"Are there conflicts across documents regarding: {base}?",
+                    f"What evidence is missing to conclusively answer: {base}?",
+                ]
+                followup_questions = candidates[:count]
+
+            adversarial_results = []
+            for followup in followup_questions:
+                followup_response, followup_refs, followup_data = await _run_usecase_query(
+                    query=followup,
+                    top_k_value=request.top_k,
+                    chunk_top_k_value=request.chunk_top_k,
+                    include_chunk_content=False,
+                )
+                followup_contexts = _extract_contexts_from_data(followup_data)
+                followup_score = _lexical_overlap_score(
+                    followup_response, followup_contexts
+                )
+                followup_idk = (
+                    "i do not know based on the provided documents"
+                    in followup_response.strip().lower()
+                )
+                followup_pass = (followup_score >= threshold or followup_idk) and (
+                    len(followup_refs) > 0
+                )
+                adversarial_results.append(
+                    {
+                        "question": followup,
+                        "response": followup_response,
+                        "groundedness_score": round(followup_score, 4),
+                        "references_count": len(followup_refs),
+                        "passed": followup_pass,
+                    }
+                )
+
+            adversarial_pass = all(
+                item.get("passed", False) for item in adversarial_results
+            )
+            overall_pass = compliance_pass and shepardizer_pass and adversarial_pass
+
+            evaluation = {
+                "overall_passed": overall_pass,
+                "compliance_auditor": {
+                    "passed": compliance_pass,
+                    "groundedness_score": round(groundedness_score, 4),
+                    "threshold": threshold,
+                    "idk_fallback_used": is_idk,
+                    "contexts_count": len(contexts),
+                },
+                "shepardizer": {
+                    "passed": shepardizer_pass,
+                    "references_count": len(references),
+                    "all_references_have_ids_and_paths": refs_have_ids,
+                },
+                "adversarial_lawyer": {
+                    "passed": adversarial_pass,
+                    "questions_run": len(adversarial_results),
+                    "results": adversarial_results,
+                },
+            }
+
+            return UseCaseEvaluateResponse(
+                response=response_content,
+                references=references,
+                evaluation=evaluation,
+            )
+        except Exception as e:
+            logger.error(
+                f"Error processing use-case evaluation query: {str(e)}", exc_info=True
+            )
+            raise HTTPException(status_code=500, detail=str(e))
 
     @router.post(
         "/query",
@@ -421,31 +777,16 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             if not response_content:
                 response_content = "No relevant context found for the query."
 
-            # Enrich references with chunk content if requested
-            if request.include_references and request.include_chunk_content:
-                chunks = data.get("chunks", [])
-                # Create a mapping from reference_id to chunk content
-                ref_id_to_content = {}
-                for chunk in chunks:
-                    ref_id = chunk.get("reference_id", "")
-                    content = chunk.get("content", "")
-                    if ref_id and content:
-                        # Collect chunk content; join later to avoid quadratic string concatenation
-                        ref_id_to_content.setdefault(ref_id, []).append(content)
+            include_references = FORCE_INCLUDE_REFERENCES or bool(
+                request.include_references
+            )
 
-                # Add content to references
-                enriched_references = []
-                for ref in references:
-                    ref_copy = ref.copy()
-                    ref_id = ref.get("reference_id", "")
-                    if ref_id in ref_id_to_content:
-                        # Keep content as a list of chunks (one file may have multiple chunks)
-                        ref_copy["content"] = ref_id_to_content[ref_id]
-                    enriched_references.append(ref_copy)
-                references = enriched_references
+            # Enrich references with chunk content if requested
+            if include_references and request.include_chunk_content:
+                references = _enrich_references_with_chunk_content(references, data)
 
             # Return response with or without references based on request
-            if request.include_references:
+            if include_references:
                 return QueryResponse(response=response_content, references=references)
             else:
                 return QueryResponse(response=response_content, references=None)
@@ -673,34 +1014,18 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                 # Extract references and LLM response from unified result
                 references = result.get("data", {}).get("references", [])
                 llm_response = result.get("llm_response", {})
+                include_references = FORCE_INCLUDE_REFERENCES or bool(
+                    request.include_references
+                )
 
                 # Enrich references with chunk content if requested
-                if request.include_references and request.include_chunk_content:
+                if include_references and request.include_chunk_content:
                     data = result.get("data", {})
-                    chunks = data.get("chunks", [])
-                    # Create a mapping from reference_id to chunk content
-                    ref_id_to_content = {}
-                    for chunk in chunks:
-                        ref_id = chunk.get("reference_id", "")
-                        content = chunk.get("content", "")
-                        if ref_id and content:
-                            # Collect chunk content
-                            ref_id_to_content.setdefault(ref_id, []).append(content)
-
-                    # Add content to references
-                    enriched_references = []
-                    for ref in references:
-                        ref_copy = ref.copy()
-                        ref_id = ref.get("reference_id", "")
-                        if ref_id in ref_id_to_content:
-                            # Keep content as a list of chunks (one file may have multiple chunks)
-                            ref_copy["content"] = ref_id_to_content[ref_id]
-                        enriched_references.append(ref_copy)
-                    references = enriched_references
+                    references = _enrich_references_with_chunk_content(references, data)
 
                 if llm_response.get("is_streaming"):
                     # Streaming mode: send references first, then stream response chunks
-                    if request.include_references:
+                    if include_references:
                         yield f"{json.dumps({'references': references})}\n"
 
                     response_stream = llm_response.get("response_iterator")
@@ -720,7 +1045,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
                     # Create complete response object
                     complete_response = {"response": response_content}
-                    if request.include_references:
+                    if include_references:
                         complete_response["references"] = references
 
                     yield f"{json.dumps(complete_response)}\n"
